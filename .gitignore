@@ -1,0 +1,13 @@
+# training logs and checkpoints (log/, log_test/, log_test_run_2/, ...)
+log*/
+
+# datasets
+edu_fineweb10B/
+hellaswag/
+input.txt
+
+# scratch
+model_understand.py
+
+# Python bytecode cache
+__pycache__/
