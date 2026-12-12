@@ -33,7 +33,8 @@ import tiktoken
 import torch
 from torch.nn import functional as F
 
-from model import GPT, load_checkpoint
+from checkpoints import load_checkpoint
+from model import GPT
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 HELLASWAG_DIR = os.path.join(SCRIPT_DIR, "hellaswag")
@@ -187,7 +188,7 @@ def main():
     @brief Evaluate one or more checkpoints (or a pretrained GPT-2) on HellaSwag.
     """
     parser = argparse.ArgumentParser(description="HellaSwag evaluation")
-    parser.add_argument("checkpoints", nargs="*", help="checkpoint .pt files from train_gpt.py")
+    parser.add_argument("checkpoints", nargs="*", help="GPT-2 or RoPE checkpoints from train_gpt.py")
     parser.add_argument("--pretrained", choices=["gpt2", "gpt2-medium", "gpt2-large", "gpt2-xl"],
                         help="evaluate OpenAI's GPT-2 from Hugging Face instead")
     parser.add_argument("--split", default="val", choices=["val", "train"])

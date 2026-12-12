@@ -1,12 +1,4 @@
-"""
-@file model.py
-@brief GPT-2 model definition, shared by training and evaluation scripts.
-
-Follows Andrej Karpathy's "Let's reproduce GPT-2 (124M)". Import from here
-instead of copying the classes, so that checkpoints always match the model:
-
-    from model import GPT, GPTConfig, load_checkpoint
-"""
+"""Decoder with RoPE, RMSNorm, and squared ReLU."""
 
 from dataclasses import asdict, dataclass
 import inspect
@@ -19,13 +11,14 @@ from torch.nn import functional as F
 @dataclass
 class GPTConfig:
     """
-    @brief Hyperparameters of the GPT model (defaults are GPT-2 124M).
+    @brief Hyperparameters of the RoPE decoder.
 
     @param block_size  Maximum sequence length (context window).
     @param vocab_size  Number of tokens in the vocabulary.
     @param n_layer     Number of transformer blocks.
     @param n_head      Number of attention heads per block.
     @param n_embd      Embedding / hidden dimension.
+    @param normalize_embeddings  Apply RMS normalization to token embeddings.
     """
     block_size: int = 1024
     vocab_size: int = 50257
@@ -33,6 +26,7 @@ class GPTConfig:
     n_head: int = 12
     n_embd: int = 768
     logit_softcap: float = 0.0
+    normalize_embeddings: bool = False
 
 
 class CausalSelfAttention(nn.Module):
@@ -51,22 +45,18 @@ class CausalSelfAttention(nn.Module):
         super().__init__()
         assert config.n_embd % config.n_head == 0
         head_size = config.n_embd // config.n_head
+        assert head_size % 2 == 0
 
         # query, key and value projections for all heads, in one matmul
         self.c_attn = nn.Linear(config.n_embd, 3 * config.n_embd)
-        self.q_norm = nn.RMSNorm(head_size, eps=1e-6)
-        self.k_norm = nn.RMSNorm(head_size, eps=1e-6)
-        # output projection (feeds the residual stream, so its init is scaled down)
         self.c_proj = nn.Linear(config.n_embd, config.n_embd)
-        self.c_proj.NANOGPT_SCALE_INIT = 1
 
         # create the rotary positional embeddings (RoPE) matrix
         self.register_buffer("pos_emb", self._create_rotary_pos_emb(config.block_size, head_size))
 
         self.n_head = config.n_head
         self.n_embd = config.n_embd
-        
-    
+
     def _create_rotary_pos_emb(self, block_size, head_size):
         """
         @brief Create the rotary positional embeddings (RoPE) matrix.
@@ -100,8 +90,7 @@ class CausalSelfAttention(nn.Module):
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)
 
-        # Apply rotary positional embeddings (RoPE)
-        
+        # Apply rotary positional embeddings (RoPE).
         pos_emb = self.pos_emb[:T].to(dtype=q.dtype)
         sin = pos_emb[:, 0::2]
         cos = pos_emb[:, 1::2]
@@ -113,7 +102,7 @@ class CausalSelfAttention(nn.Module):
             rotated_odd = even * sin + odd * cos
             return torch.stack((rotated_even, rotated_odd), dim=-1).flatten(-2)
 
-        # Normalize in the norm weights' dtype, then match the value projection.
+        # Normalize each head without a learned scale before applying RoPE.
         q = rotate(F.rms_norm(q, (q.size(-1),), eps=1e-6))
         k = rotate(F.rms_norm(k, (k.size(-1),), eps=1e-6))
 
@@ -128,7 +117,7 @@ class CausalSelfAttention(nn.Module):
 
 class MLP(nn.Module):
     """
-    @brief Position-wise feed-forward network: Linear -> GELU -> Linear (4x expansion).
+    @brief Position-wise feed-forward network with squared ReLU and 4x expansion.
     """
 
     def __init__(self, config):
@@ -138,10 +127,8 @@ class MLP(nn.Module):
         """
         super().__init__()
         self.c_fc = nn.Linear(config.n_embd, 4 * config.n_embd)
-        #self.gelu = nn.GELU(approximate='tanh')  # tanh approximation, as in GPT-2
         self.relu_2 = nn.ReLU()
         self.c_proj = nn.Linear(4 * config.n_embd, config.n_embd)
-        self.c_proj.NANOGPT_SCALE_INIT = 1
 
     def forward(self, x):
         """
@@ -157,7 +144,7 @@ class MLP(nn.Module):
 
 class Block(nn.Module):
     """
-    @brief One transformer block (pre-LayerNorm): attention then MLP, each with a residual connection.
+    @brief One pre-RMSNorm block with attention and MLP residual branches.
     """
 
     def __init__(self, config):
@@ -184,8 +171,7 @@ class Block(nn.Module):
 
 class GPT_rope(nn.Module):
     """
-    @brief GPT-2 language model: token + position embeddings, a stack of
-           transformer blocks, a final LayerNorm and a linear LM head.
+    @brief RoPE language model with untied token embeddings and output weights.
     """
 
     def __init__(self, config):
@@ -203,69 +189,38 @@ class GPT_rope(nn.Module):
         ))
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
 
-        # weight sharing between the token embedding and the output layer
-        # self.transformer.wte.weight = self.lm_head.weight
-
         self.apply(self._init_weights)
-
-    def _init_weights(self, module):
-        """
-        @brief Initialize weights as in GPT-2.
-
-        Linear and Embedding weights ~ N(0, 0.02), biases = 0. Projections into
-        the residual stream (marked NANOGPT_SCALE_INIT) are scaled by
-        1/sqrt(2 * n_layer), since each block adds to the residual twice.
-
-        @param module  The module to initialize (called on every submodule via apply()).
-        """
-        if isinstance(module, nn.Linear):
-            std = 0.02
-            if hasattr(module, 'NANOGPT_SCALE_INIT'):
-                std *= (2 * self.config.n_layer) ** -0.5
-            torch.nn.init.normal_(module.weight, mean=0.0, std=std)
-            if module.bias is not None:
-                torch.nn.init.zeros_(module.bias)
-        elif isinstance(module, nn.Embedding):
-            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
-
         for block in self.transformer.h:
             for proj in (block.attn.c_proj, block.mlp.c_proj):
                 nn.init.zeros_(proj.weight)
                 nn.init.zeros_(proj.bias)
+
+    def _init_weights(self, module):
+        """
+        Initialize linear and embedding weights before zeroing residual projections.
+        """
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+        if isinstance(module, nn.Linear) and module.bias is not None:
+            torch.nn.init.zeros_(module.bias)
 
     def forward(self, idx, targets=None):
         """
         @brief Run the model.
         @param idx      Token ids of shape (B, T).
         @param targets  Optional target token ids of shape (B, T).
-        @return         (logits of shape (B, T, vocab_size), loss or None).
+        @return         (None, loss) with targets, otherwise (logits, None).
         """
-        B, T = idx.size()
+        _, T = idx.size()
         assert T <= self.config.block_size, f"Cannot forward sequence of length {T}, block size is only {self.config.block_size}"
 
-        # token + position embeddings
-        tok_emb = self.transformer.wte(idx)
-        x = tok_emb 
+        x = self.transformer.wte(idx)
+        if self.config.normalize_embeddings:
+            x = F.rms_norm(x, (self.config.n_embd,), eps=1e-6)
 
         # transformer blocks
         for block in self.transformer.h:
             x = block(x)
-
-        # final LayerNorm and LM head
-        x = self.transformer.ln_f(x)
-        # logits = self.lm_head(x)
-
-        loss = None
-        # if targets is not None:
-        #     loss = F.linear_cross_entropy(
-        #         x.flatten(0, 1),          # (B * T, n_embd)
-        #         self.lm_head.weight,      # (vocab_size, n_embd), still tied to wte
-        #         targets.reshape(-1),      # (B * T,)
-        #         options=nn.LinearCrossEntropyOptions(),
-        #     )
-        #     return None, loss
-
-        # return self.lm_head(x), None
 
         x = self.transformer.ln_f(x)
         logits = self.lm_head(x)
@@ -274,62 +229,53 @@ class GPT_rope(nn.Module):
             cap = self.config.logit_softcap
             logits = cap * torch.tanh(logits.float() / cap)
 
-        loss = None
         if targets is not None:
             loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
             return None, loss
 
         return logits, None
 
-
-    def configure_optimizers(self, weight_decay, learning_rate, betas, raw_model, device_type):
+    def configure_optimizers(
+        self, weight_decay, learning_rate, betas, device_type, muon_lr, *, muon_weight_decay=None
+    ):
         """
-        @brief Create an AdamW optimizer with weight decay applied only to 2D+ parameters.
-
-        Weight matrices and embeddings (dim >= 2) are decayed; biases and
-        LayerNorm parameters (dim < 2) are not. Uses the fused AdamW kernel on CUDA.
+        @brief Use Muon for hidden matrices and AdamW for the remaining parameters.
 
         @param weight_decay   Weight decay for the decayed group.
         @param learning_rate  Initial learning rate.
         @param betas          AdamW (beta1, beta2).
         @param device_type    "cuda" or "cpu".
-        @return               The configured torch.optim.AdamW optimizer.
+        @param muon_lr        Initial Muon learning rate.
+        @param muon_weight_decay  Muon weight decay. Defaults to weight_decay.
+        @return               The AdamW and Muon optimizers.
         """
-        param_dict = {pn: p for pn, p in self.named_parameters()}
-        param_dict = {pn: p for pn, p in param_dict.items() if p.requires_grad}
+        param_dict = {name: p for name, p in self.named_parameters() if p.requires_grad}
 
-        decay_params_embd = [p for n, p in param_dict.items() if (p.dim() >= 2 and n== "transformer.wte.weight") ]
-        decay_params_non_embd = [p for n, p in param_dict.items() if (p.dim() >= 2 and n!= "transformer.wte.weight") ]
-        nodecay_params = [p for n, p in param_dict.items() if p.dim() < 2]
-
-        
-        # optimizer = torch.optim.AdamW(
-        #     [
-        #         {"params": other_params, "lr_scale": 1.0},
-        #         {"params": head_params, "lr_scale": 2.0},
-        #     ],
-        #     lr=max_lr,
-        #     betas=(0.9, 0.95),
-        # )
-
-
-
-        optim_groups = [
-            {"params": decay_params_embd, "weight_decay": 0.0, "lr_scale":60.0},
-            {"params": nodecay_params, "weight_decay": 0.0, "lr_scale":1.0},
-            {"params": decay_params_non_embd, "weight_decay": weight_decay, "lr_scale":1.0},
+        embedding_params = [p for name, p in param_dict.items() if name == "transformer.wte.weight"]
+        head_params = [p for name, p in param_dict.items() if name == "lm_head.weight"]
+        vector_params = [p for p in param_dict.values() if p.ndim < 2]
+        muon_params = [
+            p for name, p in param_dict.items()
+            if p.ndim == 2 and name not in {"transformer.wte.weight", "lm_head.weight"}
         ]
 
-        num_decay_params = sum(p.numel() for p in decay_params_embd) + sum(p.numel() for p in decay_params_non_embd)
-        num_nodecay_params = sum(p.numel() for p in nodecay_params)
-        print(f"Number of decay parameters: {num_decay_params:,}")
-        print(f"Number of no decay parameters: {num_nodecay_params:,}")
+        optim_groups = [
+            {"params": embedding_params, "weight_decay": 0.0, "lr_scale": 10.0},
+            {"params": vector_params, "weight_decay": 0.0},
+            {"params": head_params, "weight_decay": weight_decay},
+        ]
+
+        print(f"Number of Muon parameters: {sum(p.numel() for p in muon_params):,}")
+        print(f"Number of AdamW parameters: {sum(p.numel() for group in optim_groups for p in group['params']):,}")
 
         fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
         use_fused = fused_available and device_type == 'cuda'
         print(f"Fused AdamW available: {fused_available}, using fused: {use_fused}")
         optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=betas, fused=use_fused)
-        return optimizer
+        if muon_weight_decay is None:
+            muon_weight_decay = weight_decay
+        muon = torch.optim.Muon(muon_params, lr=muon_lr, weight_decay=muon_weight_decay)
+        return optimizer, muon
 
 
 # -----------------------------------------------------------------------------
@@ -351,6 +297,7 @@ def save_checkpoint(path, model, optimizer=None, **extra):
     checkpoint = {
         "model": model.state_dict(),
         "config": asdict(model.config),
+        "model_type": "rope",
         **extra,
     }
     if optimizer is not None:

@@ -8,14 +8,18 @@ settings (AdamW, gradient clipping, cosine LR schedule with warmup, ~0.5M-token
 batches via gradient accumulation).
 """
 
+import argparse
 import math
 import os
+import select
+import sys
 import time
 
 import numpy as np
 import torch
 
 from model import GPT, GPTConfig, save_checkpoint as save_model_checkpoint
+from model_rope import GPT_rope, GPTConfig as RoPEConfig
 
 
 # -----------------------------------------------------------------------------
@@ -297,51 +301,64 @@ class Logger:
 # Training
 # -----------------------------------------------------------------------------
 
+def pause_if_requested(completed_steps):
+    """Wait for a second Enter when an interactive terminal requests a pause."""
+    if not select.select([sys.stdin], [], [], 0)[0]:
+        return
+    if sys.stdin.readline() != "\n":
+        return
+
+    print(f"Paused after step {completed_steps:,}. Press Enter to resume.", flush=True)
+    sys.stdin.readline()
+    print("Training resumed.", flush=True)
+
+
 def main():
     """
-    @brief Train GPT-2 (124M) on FineWeb-Edu for NUM_EPOCHS epochs.
+    Train the selected full-data preset on FineWeb-Edu.
     """
+    parser = argparse.ArgumentParser(description="Train a GPT model on FineWeb-Edu")
+    parser.add_argument("--model", choices=("gpt2", "rope"), required=True)
+    parser.add_argument("--log-dir", help="Output directory for a new run")
+    args = parser.parse_args()
+    use_rope = args.model == "rope"
+
     # ---------------------------- hyperparameters ----------------------------
     B = 32                      # micro-batch size (sequences); lower to 16 if out of memory
     T = 1024                    # sequence length
     total_batch_size = 524288   # 2**19, ~0.5M tokens per optimizer step (as in GPT-3)
     num_epochs = 1
 
-    max_lr = 1.8e-3
+    max_lr = 3e-3 if use_rope else 1.8e-3
     min_lr = 0.1 * max_lr
+    muon_max_lr = 3e-2
+    muon_min_lr = 0.1 * muon_max_lr
     warmup_steps = 715          # as in Karpathy's run (375M tokens, as in GPT-3)
     weight_decay = 0.1
+    muon_weight_decay = 0.01
 
     eval_interval = 250         # compute validation loss every this many steps
-    val_loss_steps = 100         # validation batches per evaluation (20 * B * T tokens)
+    val_loss_steps = 100         # validation batches per evaluation
     checkpoints_per_epoch = 4   # save a checkpoint every 1/4 epoch
-    max_train_tokens = None     # None = all train shards
-    log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "log")
-
-    # ------- quick test run: comment out this block for the full run --------
-    max_train_tokens = 50_000_000   # half a shard -> ~95 steps per epoch
-    warmup_steps = 10
-    eval_interval = 10
-    checkpoints_per_epoch = 1
-    log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "log_test_run_1")
-    # -------------------------------------------------------------------------
-
-    # --------- architecture checking run parameters (comment out for full run) ---------
-    max_train_tokens = 500_000_000
-    warmup_steps = 100
-    eval_interval = 50
-    checkpoints_per_epoch = 2
-    log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "log_test_run_2")
-    # -------------------------------------------------------------------------
+    early_checkpoint_step = 3_000 if use_rope else None
+    default_log_dir = "log_mod" if use_rope else "log"
+    log_dir = args.log_dir or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), default_log_dir
+    )
+    if os.path.isdir(log_dir) and os.listdir(log_dir):
+        parser.error(f"{log_dir} is not empty. Use --log-dir for a new run.")
 
     logger = Logger(log_dir)
+    logger.log(f"model preset: {args.model}")
     logger.log(f"using device: {device}")
+    interactive = sys.stdin.isatty()
+    if interactive:
+        logger.log("Press Enter to pause after the current optimizer step.")
 
     # data
     assert total_batch_size % (B * T) == 0
     grad_accum_steps = total_batch_size // (B * T)
-    train_loader = DataLoaderLite(B=B, T=T, split="train", shuffle=True, seed=42,
-                                  max_tokens=max_train_tokens)
+    train_loader = DataLoaderLite(B=B, T=T, split="train", shuffle=True, seed=42)
     val_loader = DataLoaderLite(B=B, T=T, split="val")
 
     tokens_per_epoch = train_loader.tokens_per_epoch()
@@ -353,22 +370,34 @@ def main():
     logger.log(f"train shards: {len(train_loader.shards)}, tokens per epoch: {tokens_per_epoch:,}")
     logger.log(f"steps per epoch: {steps_per_epoch:,}, epochs: {num_epochs}, max steps: {max_steps:,}")
     logger.log(f"validation every {eval_interval} steps, checkpoint every {checkpoint_interval} steps")
+    if early_checkpoint_step is not None:
+        logger.log(f"extra checkpoint at step {early_checkpoint_step:,}")
 
     # model
     torch.set_float32_matmul_precision('high')  # TF32 for float32 matmuls
-    raw_model = GPT(GPTConfig(vocab_size=50304))  # vocab padded to a multiple of 128
+    if use_rope:
+        raw_model = GPT_rope(RoPEConfig(vocab_size=50304, normalize_embeddings=True))
+    else:
+        raw_model = GPT(GPTConfig(vocab_size=50304))
     raw_model.to(device)
     logger.log(f"parameters: {sum(p.numel() for p in raw_model.parameters()):,}")
     # compiled model for training; raw_model for the optimizer and checkpoints
     # (the compiled model's state_dict keys get an "_orig_mod." prefix)
     model = torch.compile(raw_model)
 
-    optimizer = raw_model.configure_optimizers(
+    optimizer_options = dict(
         weight_decay=weight_decay,
         learning_rate=max_lr,
         betas=(0.9, 0.95),
         device_type=device,
     )
+    if use_rope:
+        optimizer, muon_optimizer = raw_model.configure_optimizers(
+            **optimizer_options, muon_lr=muon_max_lr, muon_weight_decay=muon_weight_decay
+        )
+    else:
+        optimizer = raw_model.configure_optimizers(**optimizer_options)
+        muon_optimizer = None
 
     def evaluate():
         """
@@ -383,7 +412,7 @@ def main():
                 x, y = val_loader.next_batch()
                 x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
                 with torch.autocast(device_type=device, dtype=torch.bfloat16):
-                    logits, loss = model(x, y)
+                    _, loss = model(x, y)
                 val_loss_accum += loss.detach() / val_loss_steps
         model.train()
         return val_loss_accum.item()
@@ -395,12 +424,17 @@ def main():
         @param val_loss  Validation loss at this step.
         """
         path = os.path.join(log_dir, f"model_{step:06d}.pt")
+        optimizer_states = {}
+        if muon_optimizer is not None:
+            optimizer_states["muon_optimizer"] = muon_optimizer.state_dict()
         save_model_checkpoint(
             path, raw_model, optimizer,
+            model_type=args.model,
             step=step,
             epoch=step / steps_per_epoch,
             val_loss=val_loss,
             data_epoch=train_loader.epoch,
+            **optimizer_states,
         )
         logger.log(f"saved checkpoint {path}")
 
@@ -421,7 +455,9 @@ def main():
     model.train()
     for step in range(max_steps):
         # evaluate (and checkpoint) the model after `step` completed steps
-        is_checkpoint = step > 0 and step % checkpoint_interval == 0
+        is_checkpoint = step > 0 and (
+            step == early_checkpoint_step or step % checkpoint_interval == 0
+        )
         if step % eval_interval == 0 or is_checkpoint:
             val_loss = run_eval(step)
             if is_checkpoint:
@@ -430,6 +466,8 @@ def main():
         # one optimizer step (timed without the evaluation above)
         t0 = time.time()
         optimizer.zero_grad(set_to_none=True)
+        if muon_optimizer is not None:
+            muon_optimizer.zero_grad(set_to_none=True)
         loss_accum = 0.0
 
         # accumulate gradients over several micro-batches
@@ -438,7 +476,7 @@ def main():
             x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
 
             with torch.autocast(device_type=device, dtype=torch.bfloat16):
-                logits, loss = model(x, y)
+                _, loss = model(x, y)
 
             # scale so the accumulated gradient is the mean over all micro-batches
             loss = loss / grad_accum_steps
@@ -451,9 +489,14 @@ def main():
         # set the learning rate for this step
         lr = get_lr(step, max_lr, min_lr, warmup_steps, max_steps)
         for param_group in optimizer.param_groups:
-            param_group['lr'] = lr
+            param_group['lr'] = lr*param_group.get("lr_scale",1.0)
 
         optimizer.step()
+        if muon_optimizer is not None:
+            muon_lr = get_lr(step, muon_max_lr, muon_min_lr, warmup_steps, max_steps)
+            for param_group in muon_optimizer.param_groups:
+                param_group["lr"] = muon_lr
+            muon_optimizer.step()
 
         if device == "cuda":
             torch.cuda.synchronize()  # wait for the GPU so the timing is accurate
@@ -468,6 +511,8 @@ def main():
             f"norm {norm.item():.4f} | dt {dt * 1000:.0f}ms | tok/sec {total_batch_size / dt:,.0f}"
         )
         logger.loss(step, tokens, epoch, "train", train_loss, lr)
+        if interactive:
+            pause_if_requested(step + 1)
 
     # final evaluation and checkpoint
     val_loss = run_eval(max_steps)

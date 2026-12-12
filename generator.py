@@ -20,7 +20,7 @@ import tiktoken
 import torch
 from torch.nn import functional as F
 
-from model import load_checkpoint
+from checkpoints import load_checkpoint
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -86,16 +86,16 @@ def main():
     """
     parser = argparse.ArgumentParser(description="Generate text from a GPT checkpoint")
     parser.add_argument("checkpoint", nargs="?", default=None,
-                        help="checkpoint .pt file (default: latest in log/ or log_test/)")
-    parser.add_argument("--log_test", action="store_true",
-                        help="use the latest checkpoint in log_test/ instead of log/")
+                        help="checkpoint .pt file (default: latest for the selected preset)")
+    parser.add_argument("--model", choices=("gpt2", "rope"), default="gpt2",
+                        help="select log/ or log_mod/ when no checkpoint path is given")
     parser.add_argument("--seed", type=int, default=42, help="random seed for sampling")
     args = parser.parse_args()
 
     if args.checkpoint is not None:
         path = args.checkpoint
     else:
-        log_dir = os.path.join(SCRIPT_DIR, "log_test" if args.log_test else "log")
+        log_dir = os.path.join(SCRIPT_DIR, "log_mod" if args.model == "rope" else "log")
         path = latest_checkpoint(log_dir)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
